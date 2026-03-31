@@ -1,6 +1,8 @@
 """Local file-based memory engine implementation."""
 
 import asyncio
+import contextlib
+import fcntl
 from pathlib import Path
 from typing import Dict
 
@@ -41,6 +43,47 @@ class LocalMemoryEngine(MemoryEngine):
         """Get the HISTORY.md file path for a namespace."""
         return self._get_memory_dir(namespace) / "HISTORY.md"
 
+    def _get_lock_file(self, namespace: str) -> Path:
+        """Get the lock file path for a namespace."""
+        return self._get_memory_dir(namespace) / ".lock"
+
+    @contextlib.contextmanager
+    def _namespace_lock(self, namespace: str):
+        """Acquire an inter-process lock for a namespace.
+        
+        This lock guards all read/write operations within a namespace,
+        ensuring atomic read-modify-write semantics across MEMORY.md
+        and HISTORY.md files.
+        """
+        lock_file = self._get_lock_file(namespace)
+        ensure_dir(lock_file.parent)
+        with open(lock_file, "a+", encoding="utf-8") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(f, fcntl.LOCK_UN)
+
+    def _read_long_term_sync(self, namespace: str = "main") -> str:
+        """Synchronously read long-term memory with namespace lock."""
+        memory_file = self._get_memory_file(namespace)
+        with self._namespace_lock(namespace):
+            if memory_file.exists():
+                return memory_file.read_text(encoding="utf-8")
+            return ""
+
+    def _write_long_term_sync(self, content: str, namespace: str = "main") -> None:
+        """Synchronously write long-term memory with namespace lock."""
+        memory_file = self._get_memory_file(namespace)
+        with self._namespace_lock(namespace):
+            memory_file.write_text(content, encoding="utf-8")
+
+    def _append_history_sync(self, entry: str, namespace: str = "main") -> None:
+        """Synchronously append history with namespace lock."""
+        history_file = self._get_history_file(namespace)
+        with self._namespace_lock(namespace):
+            self._append_to_file(history_file, entry)
+
     async def create_namespace(self, namespace: str) -> None:
         """Create a new isolated memory namespace.
 
@@ -58,10 +101,7 @@ class LocalMemoryEngine(MemoryEngine):
         Returns:
             The long-term memory content as a string
         """
-        memory_file = self._get_memory_file(namespace)
-        if memory_file.exists():
-            return await asyncio.to_thread(memory_file.read_text, encoding="utf-8")
-        return ""
+        return await asyncio.to_thread(self._read_long_term_sync, namespace)
 
     async def write_long_term(self, content: str, namespace: str = "main") -> None:
         """Write long-term memory content for the specified namespace.
@@ -70,8 +110,7 @@ class LocalMemoryEngine(MemoryEngine):
             content: The memory content to write
             namespace: The memory namespace to write to
         """
-        memory_file = self._get_memory_file(namespace)
-        await asyncio.to_thread(memory_file.write_text, content, "utf-8")
+        await asyncio.to_thread(self._write_long_term_sync, content, namespace)
 
     async def append_history(self, entry: str, namespace: str = "main") -> None:
         """Append an entry to the history log for the specified namespace.
@@ -80,8 +119,7 @@ class LocalMemoryEngine(MemoryEngine):
             entry: The history entry to append
             namespace: The memory namespace to append to
         """
-        history_file = self._get_history_file(namespace)
-        await asyncio.to_thread(self._append_to_file, history_file, entry)
+        await asyncio.to_thread(self._append_history_sync, entry, namespace)
 
     def _append_to_file(self, file_path: Path, content: str) -> None:
         """Synchronously append content to a file."""
