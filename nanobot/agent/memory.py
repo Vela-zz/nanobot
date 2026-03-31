@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from loguru import logger
 
+from nanobot.agent.memory_engines import MemoryEngine
 from nanobot.utils.helpers import ensure_dir, estimate_message_tokens, estimate_prompt_tokens_chain
 
 if TYPE_CHECKING:
@@ -223,12 +224,14 @@ class MemoryConsolidator:
     """Owns consolidation policy, locking, and session offset updates."""
 
     _MAX_CONSOLIDATION_ROUNDS = 5
+    _MAX_FAILURES_BEFORE_RAW_ARCHIVE = 3
 
     _SAFETY_BUFFER = 1024  # extra headroom for tokenizer estimation drift
 
     def __init__(
         self,
-        workspace: Path,
+        memory_engine: MemoryEngine,
+        namespace: str,
         provider: LLMProvider,
         model: str,
         sessions: SessionManager,
@@ -237,7 +240,8 @@ class MemoryConsolidator:
         get_tool_definitions: Callable[[], list[dict[str, Any]]],
         max_completion_tokens: int = 4096,
     ):
-        self.store = MemoryStore(workspace)
+        self.memory_engine = memory_engine
+        self.namespace = namespace
         self.provider = provider
         self.model = model
         self.sessions = sessions
@@ -247,13 +251,139 @@ class MemoryConsolidator:
         self._get_tool_definitions = get_tool_definitions
         self._locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
 
+    @staticmethod
+    def _format_messages(messages: list[dict]) -> str:
+        lines = []
+        for message in messages:
+            if not message.get("content"):
+                continue
+            tools = f" [tools: {', '.join(message['tools_used'])}]" if message.get("tools_used") else ""
+            lines.append(
+                f"[{message.get('timestamp', '?')[:16]}] {message['role'].upper()}{tools}: {message['content']}"
+            )
+        return "\n".join(lines)
+
     def get_lock(self, session_key: str) -> asyncio.Lock:
         """Return the shared consolidation lock for one session."""
         return self._locks.setdefault(session_key, asyncio.Lock())
 
     async def consolidate_messages(self, messages: list[dict[str, object]]) -> bool:
         """Archive a selected message chunk into persistent memory."""
-        return await self.store.consolidate(messages, self.provider, self.model)
+        return await self._consolidate_with_engine(messages)
+
+    async def _consolidate_with_engine(self, messages: list[dict[str, object]]) -> bool:
+        """Consolidate messages using the memory engine."""
+        if not messages:
+            return True
+
+        if not self.memory_engine.handles_local_consolidation:
+            logger.debug(
+                "Memory consolidation skipped for engine %s namespace %s",
+                type(self.memory_engine).__name__,
+                self.namespace,
+            )
+            return True
+
+        current_memory = await self.memory_engine.read_long_term(self.namespace)
+        prompt = f"""Process this conversation and call the save_memory tool with your consolidation.
+
+## Current Long-term Memory
+{current_memory or "(empty)"}
+
+## Conversation to Process
+{self._format_messages(messages)}"""
+
+        chat_messages = [
+            {"role": "system", "content": "You are a memory consolidation agent. Call the save_memory tool with your consolidation of the conversation."},
+            {"role": "user", "content": prompt},
+        ]
+
+        try:
+            forced = {"type": "function", "function": {"name": "save_memory"}}
+            response = await self.provider.chat_with_retry(
+                messages=chat_messages,
+                tools=_SAVE_MEMORY_TOOL,
+                model=self.model,
+                tool_choice=forced,
+            )
+
+            if response.finish_reason == "error" and _is_tool_choice_unsupported(
+                response.content
+            ):
+                logger.warning("Forced tool_choice unsupported, retrying with auto")
+                response = await self.provider.chat_with_retry(
+                    messages=chat_messages,
+                    tools=_SAVE_MEMORY_TOOL,
+                    model=self.model,
+                    tool_choice="auto",
+                )
+
+            if not response.has_tool_calls:
+                logger.warning(
+                    "Memory consolidation: LLM did not call save_memory "
+                    "(finish_reason={}, content_len={}, content_preview={})",
+                    response.finish_reason,
+                    len(response.content or ""),
+                    (response.content or "")[:200],
+                )
+                return await self._fail_or_raw_archive(messages)
+
+            args = _normalize_save_memory_args(response.tool_calls[0].arguments)
+            if args is None:
+                logger.warning("Memory consolidation: unexpected save_memory arguments")
+                return await self._fail_or_raw_archive(messages)
+
+            if "history_entry" not in args or "memory_update" not in args:
+                logger.warning("Memory consolidation: save_memory payload missing required fields")
+                return await self._fail_or_raw_archive(messages)
+
+            entry = args["history_entry"]
+            update = args["memory_update"]
+
+            if entry is None or update is None:
+                logger.warning("Memory consolidation: save_memory payload contains null required fields")
+                return await self._fail_or_raw_archive(messages)
+
+            entry = _ensure_text(entry).strip()
+            if not entry:
+                logger.warning("Memory consolidation: history_entry is empty after normalization")
+                return await self._fail_or_raw_archive(messages)
+
+            await self.memory_engine.append_history(entry, self.namespace)
+            update = _ensure_text(update)
+            if update != current_memory:
+                await self.memory_engine.write_long_term(update, self.namespace)
+
+            logger.info("Memory consolidation done for {} messages", len(messages))
+            return True
+        except Exception:
+            logger.exception("Memory consolidation failed")
+            return await self._fail_or_raw_archive(messages)
+
+    async def _fail_or_raw_archive(self, messages: list[dict[str, object]]) -> bool:
+        """Increment failure count; after threshold, raw-archive messages and return True."""
+        if not self.memory_engine.handles_local_consolidation:
+            logger.debug(
+                "Raw archive skipped for engine %s namespace %s",
+                type(self.memory_engine).__name__,
+                self.namespace,
+            )
+            return True
+
+        await self._raw_archive(messages)
+        return True
+
+    async def _raw_archive(self, messages: list[dict[str, object]]) -> None:
+        """Fallback: dump raw messages to HISTORY.md without LLM summarization."""
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M")
+        await self.memory_engine.append_history(
+            f"[{ts}] [RAW] {len(messages)} messages\n"
+            f"{self._format_messages(messages)}",
+            self.namespace
+        )
+        logger.warning(
+            "Memory consolidation degraded: raw-archived {} messages", len(messages)
+        )
 
     def pick_consolidation_boundary(
         self,
@@ -298,7 +428,7 @@ class MemoryConsolidator:
         """Archive messages with guaranteed persistence (retries until raw-dump fallback)."""
         if not messages:
             return True
-        for _ in range(self.store._MAX_FAILURES_BEFORE_RAW_ARCHIVE):
+        for _ in range(self._MAX_FAILURES_BEFORE_RAW_ARCHIVE):
             if await self.consolidate_messages(messages):
                 return True
         return True

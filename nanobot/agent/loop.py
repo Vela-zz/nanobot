@@ -68,8 +68,9 @@ class AgentLoop:
         mcp_servers: dict | None = None,
         channels_config: ChannelsConfig | None = None,
         timezone: str | None = None,
+        config: "Config | None" = None,  # NEW: Configuration for memory engine
     ):
-        from nanobot.config.schema import ExecToolConfig, WebSearchConfig
+        from nanobot.config.schema import ExecToolConfig, WebSearchConfig, MemoryConfig
 
         self.bus = bus
         self.channels_config = channels_config
@@ -78,6 +79,15 @@ class AgentLoop:
         self.model = model or provider.get_default_model()
         self.max_iterations = max_iterations
         self.context_window_tokens = context_window_tokens
+        self.config = config  # NEW: Store config reference
+
+        # Initialize memory engine and namespace
+        from nanobot.agent.memory_engines.factory import create_memory_engine
+        self.memory_engine = create_memory_engine(
+            config.agents.defaults.memory if config else MemoryConfig(),
+            workspace
+        )
+        self.memory_namespace = config.get_memory_namespace() if config else "default"
         self.web_search_config = web_search_config or WebSearchConfig()
         self.web_proxy = web_proxy
         self.exec_config = exec_config or ExecToolConfig()
@@ -99,6 +109,8 @@ class AgentLoop:
             web_proxy=web_proxy,
             exec_config=self.exec_config,
             restrict_to_workspace=restrict_to_workspace,
+            memory_engine=self.memory_engine,
+            instance_namespace=self.memory_namespace,
         )
 
         self._running = False
@@ -115,7 +127,8 @@ class AgentLoop:
             asyncio.Semaphore(_max) if _max > 0 else None
         )
         self.memory_consolidator = MemoryConsolidator(
-            workspace=workspace,
+            memory_engine=self.memory_engine,
+            namespace=self.memory_namespace,
             provider=provider,
             model=self.model,
             sessions=self.sessions,
