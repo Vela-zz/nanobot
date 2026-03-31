@@ -28,6 +28,23 @@ class ChannelsConfig(Base):
     send_max_retries: int = Field(default=3, ge=0, le=10)  # Max delivery attempts (initial send included)
 
 
+class MemoryConfig(Base):
+    """Memory system configuration."""
+
+    engine: str = "local"  # "local", "mem0", or other engines
+    namespace: str = ""  # Memory namespace - if empty, auto-generated from config path
+    subagents_enabled: bool = True  # Whether subagents use memory
+    parameters: "Mem0Config" = Field(default_factory=lambda: Mem0Config())  # Engine-specific parameters
+
+
+class Mem0Config(Base):
+    """Mem0-specific configuration."""
+
+    api_key: str = ""
+    base_url: str = ""  # For self-hosted mem0
+    model: str = "text-embedding-ada-002"  # Embedding model for vectorization
+
+
 class AgentDefaults(Base):
     """Default agent configuration."""
 
@@ -42,6 +59,7 @@ class AgentDefaults(Base):
     max_tool_iterations: int = 40
     reasoning_effort: str | None = None  # low / medium / high - enables LLM thinking mode
     timezone: str = "UTC"  # IANA timezone, e.g. "Asia/Shanghai", "America/New_York"
+    memory: "MemoryConfig" = Field(default_factory=lambda: MemoryConfig())  # Memory configuration
 
 
 class AgentsConfig(Base):
@@ -258,5 +276,35 @@ class Config(BaseSettings):
             if spec and (spec.is_gateway or spec.is_local) and spec.default_api_base:
                 return spec.default_api_base
         return None
+
+    def get_memory_namespace(self) -> str:
+        """Get memory namespace, with fallback logic for auto-generation.
+
+        Returns:
+            The memory namespace to use. If not explicitly configured,
+            generates one from the config file path.
+        """
+        namespace = self.agents.defaults.memory.namespace
+        if namespace:
+            return namespace
+
+        # Auto-generate from config file path
+        # For ~/.nanobot-telegram/config.json -> "telegram"
+        # For ~/.nanobot-discord/config.json -> "discord"
+        # For /path/to/config.json -> "config"
+        config_path = getattr(self, '_config_path', None)
+        if config_path:
+            from pathlib import Path
+            p = Path(config_path)
+            candidate = p.parent.name if p.parent.name else p.stem
+
+            if candidate.startswith('.nanobot-'):
+                return candidate.replace('.nanobot-', '')
+            if candidate.startswith('nanobot-'):
+                return candidate.replace('nanobot-', '')
+
+            # fallback to file name if directory is generic
+            return p.stem
+        return "default"
 
     model_config = ConfigDict(env_prefix="NANOBOT_", env_nested_delimiter="__")
